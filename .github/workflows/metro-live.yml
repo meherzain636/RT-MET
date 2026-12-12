@@ -1,0 +1,31 @@
+name: Metro live bridge
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  send:
+    name: Parse live feeds and send
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install parser dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch, parse, and post live positions
+        env:
+          GTFS_SUBWAY_URL: ${{ secrets.GTFS_SUBWAY_URL }}
+          MTA_RT_URLS: ${{ secrets.MTA_RT_URLS }}
+          METRO_INGEST_URL: ${{ secrets.METRO_INGEST_URL }}
+          METRO_INGEST_TOKEN: ${{ secrets.METRO_INGEST_TOKEN }}
+        run: python parse_live.py
