@@ -294,6 +294,8 @@ def _build_train(vehicle, trip_update, now, parents, names, lines_by_route, rout
             'minutes': _minutes_until(row['when'], now) if row['when'] and not stale else None,
             'is_next': len(upcoming) == 0,
         })
+        if len(upcoming) >= 12:
+            break
     if not upcoming and next_name and not stale:
         upcoming.append({
             'parent': next_parent,
@@ -336,52 +338,6 @@ def _build_train(vehicle, trip_update, now, parents, names, lines_by_route, rout
     }
 
 
-def _station_boards(trains, slug_by_parent):
-    grouped = {}
-    for train in trains:
-        if train['status'] == 'offline' or train.get('bearing') not in ('N', 'S'):
-            continue
-        hits = []
-        for stop in (train.get('upcoming') or [])[:4]:
-            slug = slug_by_parent.get(stop.get('parent'))
-            if slug:
-                hits.append((slug, stop))
-        if not hits and train.get('status') == 'stopped':
-            slug = slug_by_parent.get(train.get('here_parent'))
-            if slug:
-                hits.append((slug, {'name': train.get('location') or '', 'clock': '', 'minutes': None}))
-        seen = set()
-        for slug, hit in hits:
-            if slug in seen:
-                continue
-            seen.add(slug)
-            bucket = grouped.setdefault(slug, {'N': [], 'S': []})
-            if len(bucket[train['bearing']]) >= 40:
-                continue
-            bucket[train['bearing']].append({
-                'url': train['url'],
-                'trip_id': train['trip_id'],
-                'short_name': train['short_name'],
-                'color': train['color'],
-                'text_color': train['text_color'],
-                'headsign': train['headsign'],
-                'status': train['status'],
-                'place': hit.get('name') or '',
-                'clock': hit.get('clock') or '',
-                'minutes': hit.get('minutes'),
-            })
-    return {
-        slug: {
-            'directions': [
-                {'id': 'N', 'label': 'Northbound', 'rows': rows['N']},
-                {'id': 'S', 'label': 'Southbound', 'rows': rows['S']},
-            ],
-        }
-        for slug, rows in grouped.items()
-        if rows['N'] or rows['S']
-    }
-
-
 def _fetch(urls):
     messages = []
     failed = 0
@@ -398,7 +354,7 @@ def _fetch(urls):
 
 def _post(url, token, payload):
     body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
-    if len(body) > 1536 * 1024:
+    if len(body) > 3 * 1024 * 1024:
         print(f'Live payload is too large ({len(body)} bytes)', file=sys.stderr)
         raise SystemExit(1)
     request = urllib.request.Request(
@@ -416,7 +372,16 @@ def _post(url, token, payload):
             status = response.status
             answer = response.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as error:
-        print(f'live post failed status={error.code}', file=sys.stderr)
+        detail = error.read().decode('utf-8', 'replace')[:400]
+        print(
+            f'live post failed status={error.code} bytes={len(body)} '
+            f'server={error.headers.get("server", "")} cf-ray={error.headers.get("cf-ray", "")}',
+            file=sys.stderr,
+        )
+        if detail:
+            print(detail, file=sys.stderr)
+        # Django returns 401 for a bad token. 403 here is almost always Cloudflare/WAF
+        # blocking a large POST from GitHub Actions — same token/URL as the schedule bridge.
         raise SystemExit(1) from None
     except urllib.error.URLError:
         print('live post failed', file=sys.stderr)
@@ -431,7 +396,7 @@ def main():
     ingest = _env('METRO_INGEST_URL')
     token = _env('METRO_INGEST_TOKEN')
     feed_urls = _urls(_env('MTA_RT_URLS'))
-    routes, lines, names, parents, slug_by_parent = _schedule(_download(_env('GTFS_SUBWAY_URL'), 120))
+    routes, lines, names, parents, _slug_by_parent = _schedule(_download(_env('GTFS_SUBWAY_URL'), 120))
     messages, failed = _fetch(feed_urls)
     vehicles = {}
     updates = {}
@@ -457,7 +422,8 @@ def main():
         'live': failed < len(feed_urls) and bool(trains),
         'counts': counts,
         'trains': trains,
-        'stations': _station_boards(trains, slug_by_parent),
+        # Boards are rebuilt on the site from trains so the POST stays under the live limit.
+        'stations': {},
     }
     if failed:
         print(f'{failed} live feed(s) failed', file=sys.stderr)
